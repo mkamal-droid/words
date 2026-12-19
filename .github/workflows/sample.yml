@@ -1,0 +1,43 @@
+name: Voice sample (Ming vs Kokoro)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MING_COMMIT: c88c023ea6ccc08fd1e7a1d289cb6246c21deff1
+
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install Ming and Kokoro (CPU)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q espeak-ng ffmpeg
+          git clone -q https://github.com/inclusionAI/Ming-3.0-tts.git ming && git -C ming checkout -q $MING_COMMIT
+          pip install -q -U pip setuptools wheel
+          pip install -q torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          grep -v -E '^(torch|torchaudio)==' ming/requirements.txt > req-ming.txt
+          pip install -q -r req-ming.txt
+          pip install -q "transformers==4.46.3" "kokoro>=0.9.4" soundfile "misaki[en]"
+          # 32-bit maths: much faster on a CPU
+          sed -i "s/torch.bfloat16/torch.float32/g" ming/ming_tts.py
+          sed -i "s/self.llm_dytpe = torch.bfloat16/self.llm_dytpe = torch.float32/; s/dtype=torch.bfloat16)/dtype=torch.float32)/" ming/modeling_bailingmm.py
+          sed -i "s/torch.autocast(device_type='cuda', dtype=torch.bfloat16)/torch.autocast(device_type='cpu', enabled=False)/g" ming/modeling_bailingmm.py
+      - name: Make the sample
+        run: python sample.py
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip -q -r voice-sample.zip sample
+          gh release delete voice-sample -y --cleanup-tag 2>/dev/null || true
+          gh release create voice-sample voice-sample.zip key.txt --title "Voice sample: A-E" \
+            --notes "Same 25 words and sentences in 5 voices (folders A-E). Choose by ear first, then open key.txt."
