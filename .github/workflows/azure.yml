@@ -1,0 +1,126 @@
+name: Record clips with Azure British voices
+
+# Needs two repo secrets: AZURE_SPEECH_KEY and AZURE_SPEECH_REGION (e.g. australiaeast).
+# "sample" makes a short listening test (20 items in 6 voices). "full" records every clip; the free tier allows
+# 20 requests a minute, so it runs in up to three parts of about 5.5 hours each, one after another.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "sample or full"
+        default: "sample"
+
+permissions:
+  contents: write
+
+jobs:
+  sample:
+    if: inputs.mode == 'sample'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install requests mutagen
+      - env:
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+        run: python tts_azure.py --sample
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip -q -r azure-sample.zip sample
+          gh release delete azure-sample -y --cleanup-tag 2>/dev/null || true
+          gh release create azure-sample azure-sample.zip --title "Azure voice sample" \
+            --notes "20 words and sentences in 6 British voices. Unzip and listen."
+
+  part1:
+    if: inputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      left: ${{ steps.run.outputs.left }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install requests mutagen
+      - id: run
+        env:
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+        run: |
+          python tts_azure.py --minutes 320
+          echo "left=$(cat left.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: progress-1
+          path: out
+          retention-days: 3
+
+  part2:
+    needs: part1
+    if: needs.part1.outputs.left != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      left: ${{ steps.run.outputs.left }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: progress-1
+          path: out
+      - run: pip install requests mutagen
+      - id: run
+        env:
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+        run: |
+          python tts_azure.py --minutes 320
+          echo "left=$(cat left.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: progress-2
+          path: out
+          retention-days: 3
+
+  part3:
+    needs: part2
+    if: needs.part2.outputs.left != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: progress-2
+          path: out
+      - run: pip install requests mutagen
+      - env:
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+        run: python tts_azure.py --minutes 320
+      - uses: actions/upload-artifact@v4
+        with:
+          name: progress-3
+          path: out
+          retention-days: 3
+
+  package:
+    needs: [part1, part2, part3]
+    if: always() && needs.part1.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take the latest progress
+        uses: actions/download-artifact@v4
+        with:
+          pattern: progress-*
+          path: parts
+      - run: |
+          last=$(ls -d parts/progress-* | sort | tail -1)
+          mkdir -p out && cp -r "$last"/. out/
+          python package.py
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="audio-azure-r${{ github.run_number }}"
+          gh release create "$tag" dist/uccharon-audio-uk.zip dist/manifest.json dist/REPORT.md \
+            --title "Azure British audio (run ${{ github.run_number }})" --notes-file dist/REPORT.md
