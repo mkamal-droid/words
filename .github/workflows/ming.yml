@@ -1,0 +1,116 @@
+name: Record all clips (Ming, normal quality)
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: "Parallel jobs"
+        default: "20"
+      limit:
+        description: "Clips per job (0 = all; 3 = quick test)"
+        default: "0"
+
+permissions:
+  contents: write
+
+env:
+  MING_COMMIT: c88c023ea6ccc08fd1e7a1d289cb6246c21deff1
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - id: plan
+        run: echo "shards=$(python3 -c 'import sys,json; print(json.dumps(list(range(int(sys.argv[1])))))' '${{ inputs.shards }}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Python environment cache
+        id: venv
+        uses: actions/cache@v4
+        with:
+          path: ~/venv
+          key: venv-ming10-${{ env.MING_COMMIT }}
+      - name: Install (only when not cached)
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          git clone -q https://github.com/inclusionAI/Ming-3.0-tts.git ming && git -C ming checkout -q $MING_COMMIT
+          python -m venv ~/venv
+          ~/venv/bin/pip install -q -U pip setuptools wheel
+          ~/venv/bin/pip install -q torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          grep -v -E '^(torch|torchaudio)==' ming/requirements.txt > req-ming.txt
+          ~/venv/bin/pip install -q -r req-ming.txt
+          ~/venv/bin/pip install -q "transformers==4.46.3" soundfile
+      - name: Model cache
+        id: models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-ming-v1
+      - name: Download the model (only when not cached)
+        if: steps.models.outputs.cache-hit != 'true'
+        run: ~/venv/bin/python -c "from huggingface_hub import snapshot_download as s; s('inclusionAI/Ming-3.0-tts-0.5B')"
+
+  generate:
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.setup.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/venv
+          key: venv-ming10-${{ env.MING_COMMIT }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-ming-v1
+          fail-on-cache-miss: true
+      - name: Ming code (32-bit maths, faster on a CPU)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+          git clone -q https://github.com/inclusionAI/Ming-3.0-tts.git ming && git -C ming checkout -q $MING_COMMIT
+          sed -i "s/torch.bfloat16/torch.float32/g" ming/ming_tts.py
+          sed -i "s/self.llm_dytpe = torch.bfloat16/self.llm_dytpe = torch.float32/; s/dtype=torch.bfloat16)/dtype=torch.float32)/" ming/modeling_bailingmm.py
+          sed -i "s/torch.autocast(device_type='cuda', dtype=torch.bfloat16)/torch.autocast(device_type='cpu', enabled=False)/g" ming/modeling_bailingmm.py
+      - name: Record shard ${{ matrix.shard }}
+        env:
+          HF_HUB_OFFLINE: "1"
+        run: ~/venv/bin/python tts_ming.py --shard ${{ matrix.shard }} --shards ${{ inputs.shards }} --limit ${{ inputs.limit }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shard-${{ matrix.shard }}
+          path: out
+          retention-days: 5
+
+  package:
+    needs: generate
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: out
+          merge-multiple: true
+      - run: |
+          cat out/meta-*.jsonl > out/meta.jsonl
+          python package.py
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="audio-words-r${{ github.run_number }}"
+          gh release create "$tag" dist/uccharon-audio-uk.zip dist/manifest.json dist/REPORT.md \
+            --title "Ming British audio, normal quality (run ${{ github.run_number }})" --notes-file dist/REPORT.md
